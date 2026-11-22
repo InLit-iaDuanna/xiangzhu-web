@@ -55,8 +55,8 @@
 .dw-alert button{background:none;color:inherit;padding:2px;margin-left:auto;display:grid;place-items:center}
 .dw-spin{animation:dw-spin 1s linear infinite}
 @keyframes dw-spin{to{transform:rotate(360deg)}}
-.dw-map .dw-map-caption:not(.dw-map-legend){bottom:52px}
-.dw-map-legend{display:flex;align-items:center;gap:12px;bottom:30px;left:12px;right:55px;padding:6px 10px}
+.dw-map .dw-map-caption:not(.dw-map-legend){bottom:14px}
+.dw-map-legend{display:flex;align-items:center;gap:12px;bottom:38px;left:12px;right:55px;padding:6px 10px}
 .dw-map-legend>span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
 .dw-map-legend i{display:inline-block;width:16px;height:0;border-top-width:3px;border-top-style:solid;border-radius:2px}
 .dw-map-legend i.candidate{border-top-color:#ffd27a;border-top-style:dashed}
@@ -93,3 +93,25 @@
 .main-surface.debug-surface .dw-map-viewport{min-height:0}
 .main-surface.debug-surface .dw-inspector{max-height:none}
 .main-surface.debug-surface .dw-test-results{padding:0 14px 12px}
+
+/* ===== 场域设计 · 多张现状照片缩略图 ===== */
+.dw-scene-thumbs{display:flex;gap:6px;flex-wrap:wrap;padding:8px 10px 2px}
+.dw-scene-thumb{position:relative;width:56px;height:42px;border-radius:6px;overflow:hidden;border:2px solid #d6dfd2;padding:0;background:none;cursor:pointer;flex:0 0 auto}
+.dw-scene-thumb.active{border-color:#2f7d4f}
+.dw-scene-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.dw-scene-thumb button{position:absolute;top:0;right:0;background:#000000a6;color:#fff;border:0;border-radius:0 0 0 6px;width:16px;height:16px;display:grid;place-items:center;cursor:pointer;padding:0}
+.dw-scene-thumb button:hover{background:#a04332}
+
+/* ===== 场域设计 · 方案图预览与下载 ===== */
+.dw-plan-image{width:100%;display:block;border:1px solid #d6dfd2;border-radius:10px;background:#f6f8f2}
+a.dw-secondary{text-decoration:none;display:inline-flex;align-items:center;gap:6px}
+
+/* ===== AI 效果图多版网格与状态 ===== */
+.dw-plan-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.dw-plan-grid figure{margin:0;display:flex;flex-direction:column;gap:6px}
+.dw-plan-grid img{width:100%;aspect-ratio:4/3;object-fit:cover;border:1px solid #d6dfd2;border-radius:10px;background:#f6f8f2}
+.dw-plan-grid figcaption{font-size:11px;color:#41543f;display:flex;align-items:center;justify-content:space-between;gap:6px}
+.dw-effect-guide{display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:#26382c;line-height:1.75}
+.dw-effect-guide b{color:#a04332}
+.dw-effect-guide p{margin:0;white-space:pre-wrap}
+.dw-effect-loading{display:flex;align-items:center;gap:10px;padding:26px 8px;color:#41543f;font-size:13px}

@@ -28,6 +28,7 @@ async function proxy(request: Request) {
       body: ['GET', 'HEAD'].includes(request.method)
         ? undefined
         : await request.arrayBuffer(),
+      signal: request.signal,
       redirect: 'manual',
     });
     const outgoing = new Headers(response.headers);

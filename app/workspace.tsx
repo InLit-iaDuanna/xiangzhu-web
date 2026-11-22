@@ -83,20 +83,28 @@ import {
 } from '@/components/ui/tooltip';
 import Landing from './landing';
 import SpatialEditor from './spatial-editor';
+import ElderTestDialog, { type ElderAutoRun } from './elder-test-dialog';
 import { emptySpatial, type Spatial } from '@/lib/spatial';
 import { ApiError, request } from '@/lib/v2/client';
+import { resolveProjectMappings } from '@/lib/v2/project-mapping';
 import {
   ATTACHMENT_ACCEPT,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_COUNT,
+  MAX_TOTAL_IMAGE_ATTACHMENT_BYTES,
   formatFileSize,
   getAssistantStatus,
   parseArchiveFill,
+  parseWorkspaceActions,
   readAttachment,
   streamAssistant,
+  stripAssistantInternalProtocol,
+  stripWorkspaceActions,
   stripArchiveFill,
   toPayloadAttachments,
   type DraftAttachment,
+  type AssistantStatus,
+  type WorkspaceAction,
 } from '@/lib/assistant';
 import {
   PHOTO_SLOTS,
@@ -147,9 +155,25 @@ type Plan = {
   tasks?: string[];
 };
 type PlanTextField = Exclude<keyof Plan, 'tasks'>;
+const ASSISTANT_PLAN_FIELDS: PlanTextField[] = [
+  'title',
+  'body',
+  'scene',
+  'scope',
+  'references',
+  'innovation',
+  'compliance',
+  'implementation',
+  'cost',
+  'maintenance',
+  'verification',
+  'tradeoffs',
+];
 type Project = {
   spatial?: Spatial;
   id: string;
+  /** 持久的本机 UI 项目到业务服务端项目的映射。 */
+  serverProjectId?: string;
   name: string;
   address: string;
   updated: string;
@@ -183,7 +207,12 @@ type ChatMessage = {
   thinking?: string;
   /** 已把这轮图片存入的图片库分类，避免重复入库。 */
   filedSlot?: string;
+  /** AI 动作执行结果，以操作卡片形式回显在对话里。 */
+  runs?: ActionRun[];
 };
+
+/** AI 工作台动作的执行摘要。 */
+type ActionRun = { label: string; ok: boolean; detail?: string };
 
 type KnowledgeLayer = {
   title: string;
@@ -420,40 +449,64 @@ function normalizeProject(value: Project): Project {
     debugEntry: value.debugEntry === 'confirmed' ? 'confirmed' : 'pending',
   };
 }
-function readDB(): Promise<Project[] | undefined> {
+function openWorkspaceDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const r = indexedDB.open('xiangzhu-workspace', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('data');
-    r.onerror = () => reject(r.error);
-    r.onsuccess = () => {
-      const db = r.result;
-      const q = db.transaction('data').objectStore('data').get('projects');
-      q.onsuccess = () => {
-        resolve(q.result);
-        db.close();
-      };
-      q.onerror = () => reject(q.error);
+    const request = indexedDB.open('xiangzhu-workspace', 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('data'))
+        request.result.createObjectStore('data');
     };
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error('本机数据存储正被其他页面占用'));
+    request.onsuccess = () => resolve(request.result);
   });
 }
-function writeDB(data: Project[]) {
-  return new Promise<void>((resolve, reject) => {
-    const r = indexedDB.open('xiangzhu-workspace', 1);
-    r.onerror = () => reject(r.error);
-    r.onsuccess = () => {
-      const db = r.result,
-        t = db.transaction('data', 'readwrite');
-      t.objectStore('data').put(data, 'projects');
-      t.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      t.onerror = () => reject(t.error);
-    };
+function readDB(): Promise<Project[] | undefined> {
+  return new Promise((resolve, reject) => {
+    void openWorkspaceDB()
+      .then((db) => {
+        const transaction = db.transaction('data', 'readonly');
+        const request = transaction.objectStore('data').get('projects');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+        transaction.oncomplete = () => db.close();
+        transaction.onabort = () => {
+          db.close();
+          reject(transaction.error ?? new Error('本机数据读取已中断'));
+        };
+      })
+      .catch(reject);
   });
+}
+function writeDB(data: Project[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    void openWorkspaceDB()
+      .then((db) => {
+        const transaction = db.transaction('data', 'readwrite');
+        transaction.objectStore('data').put(withoutServerProjectIds(data), 'projects');
+        transaction.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        transaction.onerror = () => {
+          db.close();
+          reject(transaction.error ?? new Error('本机数据写入失败'));
+        };
+        transaction.onabort = () => {
+          db.close();
+          reject(transaction.error ?? new Error('本机数据写入已中断'));
+        };
+      })
+      .catch(reject);
+  });
+}
+function withoutServerProjectIds(projects: Project[]) {
+  return projects.map(({ serverProjectId: _serverProjectId, ...project }) => project);
 }
 export default function Workspace() {
   const [projects, setProjects] = useState<Project[]>([sample]);
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
   const [ready, setReady] = useState(false);
   const [page, setPage] = useState<WorkspacePage>('debug');
   const [fadingPanel, setFadingPanel] = useState<WorkspacePanel | null>(null);
@@ -462,13 +515,25 @@ export default function Workspace() {
   const [debugTab, setDebugTab] = useState('map');
   const [assistant, setAssistant] = useState(true);
   const [assistantZoomed, setAssistantZoomed] = useState(false);
-  /** 调试台「转译平面图」AI 识别所需的后端项目与连接状态。 */
-  const [spatialProjectId, setSpatialProjectId] = useState('');
+  /** 调试台服务连接状态；服务端项目 ID 存在当前 Project 映射中。 */
+  const [elderOpen, setElderOpen] = useState(false);
+  /** 当前调试路径交给 yeye.chugao.art 老人 NPC 评估的文字上下文。 */
+  const [elderTextContext, setElderTextContext] = useState('');
+  /** 协作区 AI 触发的自动测试参数；seq 变化时对话框自动全选并开跑。 */
+  const [elderAutoRun, setElderAutoRun] = useState<ElderAutoRun | null>(null);
   const [spatialConnected, setSpatialConnected] = useState(false);
+  const recoveryConflictReported = useRef(false);
   /** 工作台文档（服务器 doc）版本与保存代数：乐观锁与响应乱序保护。 */
   const docVersion = useRef(0);
   const docLoaded = useRef(false);
   const saveGeneration = useRef(0);
+  const remoteSavePending = useRef(false);
+  const remoteSaveBusy = useRef(false);
+  const offlineLoaded = useRef(false);
+  const offlineSnapshot = useRef<Project[] | null>(null);
+  const localStoreReady = useRef(false);
+  const migrationDeferred = useRef(false);
+  const mappingRequestInFlight = useRef(false);
   /** 本机 IndexedDB 旧数据待迁移至服务器（迁移确认弹窗）。 */
   const [migrateLocal, setMigrateLocal] = useState<Project[] | null>(null);
   const [migrateBusy, setMigrateBusy] = useState(false);
@@ -513,20 +578,21 @@ export default function Workspace() {
   const aiAbort = useRef<AbortController | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiPhase, setAiPhase] = useState('');
-  const [aiStatus, setAiStatus] = useState<{
-    available: boolean;
-    version: string | null;
-  } | null>(null);
+  const [aiStatus, setAiStatus] = useState<AssistantStatus | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     getAssistantStatus(controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return;
-        setAiStatus({ available: result.available, version: result.version });
+        setAiStatus(result);
       })
       .catch(() => {
         if (!controller.signal.aborted) {
-          setAiStatus({ available: false, version: null });
+          setAiStatus({
+            available: false,
+            textAI: { provider: null, protocol: null, configured: false, available: false, model: null },
+            imageGen: { executor: null, configured: false, available: false, model: null, count: 0 },
+          });
         }
       });
     return () => {
@@ -535,30 +601,11 @@ export default function Workspace() {
       aiAbort.current = null;
     };
   }, []);
-  // 连接本地业务服务：为调试台「转译平面图」的 AI 识别准备后端项目。
-  useEffect(() => {
-    void (async () => {
-      try {
-        const list = await request<{ id: string }[]>('/api/v1/projects');
-        let pid = list[0]?.id;
-        if (!pid) {
-          const created = await request<{ id: string }>('/api/v1/projects', {
-            method: 'POST',
-            body: JSON.stringify({
-              name: '青溪村 · 适老化建设计划',
-              mode: 'demo',
-            }),
-          });
-          pid = created.id;
-        }
-        setSpatialProjectId(pid);
-        setSpatialConnected(true);
-      } catch {
-        setSpatialConnected(false);
-      }
-    })();
-  }, []);
   const project = projects.find((p) => p.id === active) || projects[0];
+  const currentServerProjectId = project?.serverProjectId ?? '';
+  const projectMappingSignature = projects
+    .map((item) => `${item.id}:${item.serverProjectId ?? ''}`)
+    .join('|');
   const plan =
     project.plans.find((p) => p.id === displayedPlan) || project.plans[0];
   const comparisonPlans = compareIds
@@ -581,6 +628,201 @@ export default function Workspace() {
     panelMeta.find((item) => item.id === conversationPanel)?.title || '档案';
   // 建档 → 调试 → 方案 的推进状态，界面提示与助手上下文共用这一份判断。
   const flow = computeWorkspaceFlow(project, conversationPanel);
+  useEffect(() => {
+    if (!ready) return;
+    let cancelled = false;
+
+    const reportRecoveryConflict = () => {
+      setSaved('本机与服务器数据不一致，已暂停自动同步');
+      if (!recoveryConflictReported.current) {
+        setNotice('本机与服务器各有未确认的数据，自动同步已暂停以避免覆盖；请先导出本机数据并确认服务器版本。');
+        recoveryConflictReported.current = true;
+      }
+    };
+
+    const reconcileWorkspaceDoc = async () => {
+      if (
+        migrateLocal ||
+        migrationDeferred.current ||
+        (!remoteSavePending.current && docLoaded.current)
+      )
+        return;
+      if (remoteSaveBusy.current) return;
+
+      const remote = await request<{
+        doc: Project[] | null;
+        version: number;
+      }>('/api/v1/workspace/doc');
+      if (cancelled) return;
+      const current = projectsRef.current;
+      const serverProjects = (remote.doc ?? []).map(normalizeProject);
+      const sameContent =
+        serverProjects.length > 0 &&
+        JSON.stringify(withoutServerProjectIds(current)) ===
+          JSON.stringify(withoutServerProjectIds(serverProjects));
+
+      if (sameContent) {
+        docVersion.current = remote.version;
+        docLoaded.current = true;
+        remoteSavePending.current = false;
+        offlineLoaded.current = false;
+        offlineSnapshot.current = serverProjects;
+        recoveryConflictReported.current = false;
+        setSaved('已保存至服务器');
+        return;
+      }
+
+      if (!docLoaded.current && serverProjects.length > 0) {
+        const baseline = offlineSnapshot.current;
+        const localChanged =
+          baseline !== null &&
+          JSON.stringify(withoutServerProjectIds(current)) !==
+            JSON.stringify(withoutServerProjectIds(baseline));
+        if (offlineLoaded.current || localChanged) {
+          reportRecoveryConflict();
+          return;
+        }
+        setProjects(serverProjects);
+        setActive(serverProjects[0].id);
+        docVersion.current = remote.version;
+        docLoaded.current = true;
+        remoteSavePending.current = false;
+        offlineSnapshot.current = serverProjects;
+        setSaved('已从服务器恢复');
+        return;
+      }
+
+      if (
+        docLoaded.current &&
+        remote.doc?.length &&
+        remote.version !== docVersion.current
+      ) {
+        reportRecoveryConflict();
+        return;
+      }
+
+      if (!localStoreReady.current && !docLoaded.current) {
+        reportRecoveryConflict();
+        return;
+      }
+
+      let localSaved = false;
+      let localError: unknown;
+      try {
+        await writeDB(current);
+        localSaved = true;
+      } catch (error) {
+        localError = error;
+      }
+      if (cancelled) return;
+
+      docVersion.current = remote.version;
+      docLoaded.current = true;
+      remoteSaveBusy.current = true;
+      try {
+        const result = await request<{ version: number }>(
+          '/api/v1/workspace/doc',
+          {
+            method: 'PUT',
+            body: JSON.stringify({ doc: withoutServerProjectIds(current), version: remote.version }),
+          },
+        );
+        if (cancelled) return;
+        docVersion.current = result.version;
+        remoteSavePending.current = false;
+        offlineLoaded.current = false;
+        offlineSnapshot.current = current;
+        recoveryConflictReported.current = false;
+        setSaved(
+          localSaved ? '离线数据已同步至服务器' : '服务器已恢复（本机副本写入失败）',
+        );
+        if (!localSaved) {
+          setNotice(
+            `服务器已同步，但本机副本写入失败：${localError instanceof Error ? localError.message : '未知存储错误'}`,
+          );
+        }
+      } catch (error) {
+        remoteSavePending.current = true;
+        if (error instanceof ApiError && error.status === 409) {
+          reportRecoveryConflict();
+        } else if (localSaved) {
+          setSaved('已保存至本地（待同步服务器）');
+        } else {
+          setSaved('恢复同步失败（本地与服务器均未保存）');
+        }
+      } finally {
+        remoteSaveBusy.current = false;
+      }
+    };
+
+    const connect = async () => {
+      if (mappingRequestInFlight.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSpatialConnected(false);
+        return;
+      }
+      mappingRequestInFlight.current = true;
+      try {
+        const available = await request<{ id: string }[]>('/api/v1/projects');
+        if (cancelled) return;
+        const candidates = resolveProjectMappings(
+          projectsRef.current,
+          available.map((item) => item.id),
+        );
+        const known = new Set(available.map((item) => item.id));
+        for (const candidate of candidates) {
+          const serverProjectId = candidate.serverProjectId;
+          if (!serverProjectId || known.has(serverProjectId)) continue;
+          await request('/api/v1/projects', {
+            method: 'POST',
+            body: JSON.stringify({
+              id: serverProjectId,
+              name: candidate.name,
+              mode: 'demo',
+              ...(candidate.spatial ? { spatial: candidate.spatial } : {}),
+            }),
+          });
+          known.add(serverProjectId);
+          if (cancelled) return;
+        }
+        if (cancelled) return;
+
+        // Only expose mappings in the current UI state after every backend
+        // project was found or idempotently created. Mapping metadata is
+        // recomputed from the backend and material URLs, not saved in project data.
+        const resolvedById = new Map(
+          candidates.map((item) => [item.id, item.serverProjectId]),
+        );
+        setProjects((current) => {
+          let changed = false;
+          const next = current.map((item) => {
+            const serverProjectId = resolvedById.get(item.id);
+            if (serverProjectId && item.serverProjectId !== serverProjectId) {
+              changed = true;
+              return { ...item, serverProjectId };
+            }
+            return item;
+          });
+          return changed ? next : current;
+        });
+        setSpatialConnected(true);
+        await reconcileWorkspaceDoc();
+      } catch {
+        if (!cancelled) setSpatialConnected(false);
+      } finally {
+        mappingRequestInFlight.current = false;
+      }
+    };
+
+    void connect();
+    const retry = window.setInterval(() => void connect(), 12000);
+    window.addEventListener('online', connect);
+    return () => {
+      cancelled = true;
+      window.clearInterval(retry);
+      window.removeEventListener('online', connect);
+    };
+  }, [active, migrateLocal, projectMappingSignature, ready]);
   const setWorkspacePage = useCallback((value: WorkspacePage) => {
     const previous = panelMeta.some((item) => item.id === pageRef.current)
       ? (pageRef.current as WorkspacePanel)
@@ -612,6 +854,7 @@ export default function Workspace() {
         docVersion.current = result.version;
         if (result.doc?.length) {
           const normalizedProjects = result.doc.map(normalizeProject);
+          offlineSnapshot.current = normalizedProjects;
           const firstPlan = normalizedProjects[0].plans[0]?.id || '';
           setProjects(normalizedProjects);
           setActive(normalizedProjects[0].id);
@@ -627,8 +870,11 @@ export default function Workspace() {
         // 服务器无数据或不可达：回读本机 IndexedDB（旧版本数据或离线草稿）。
         try {
           const local = await readDB();
+          localStoreReady.current = true;
           if (local?.length) {
             const normalizedProjects = local.map(normalizeProject);
+            offlineLoaded.current = true;
+            offlineSnapshot.current = normalizedProjects;
             const firstPlan = normalizedProjects[0].plans[0]?.id || '';
             setProjects(normalizedProjects);
             setActive(normalizedProjects[0].id);
@@ -637,16 +883,22 @@ export default function Workspace() {
             if (serverReachable) {
               // 服务器可达但为空：提示一键迁移；迁移完成前不向服务器写入，防误覆盖。
               setMigrateLocal(normalizedProjects);
+              setSaved('本机数据待导入服务器');
             } else {
-              docLoaded.current = true;
-              setSaved('已保存至本地（离线）');
+              setSaved('本机副本已载入');
             }
           } else if (serverReachable) {
             docLoaded.current = true;
             setSaved('尚未创建项目');
+            offlineSnapshot.current = [sample];
+          } else {
+            offlineSnapshot.current = projectsRef.current;
           }
-        } catch {
-          if (serverReachable) docLoaded.current = true;
+        } catch (error) {
+          setSaved('本机数据读取失败');
+          setNotice(
+            `无法读取本机保存：${error instanceof Error ? error.message : '未知存储错误'}`,
+          );
         }
       }
       setReady(true);
@@ -668,31 +920,84 @@ export default function Workspace() {
   useEffect(() => {
     if (!ready) return;
     const id = setTimeout(() => {
-      // 本地 IndexedDB 始终留一份兜底（离线仍可继续工作）。
-      writeDB(projects).catch(() => {});
-      if (!docLoaded.current) return;
       const generation = ++saveGeneration.current;
-      request<{ version: number }>('/api/v1/workspace/doc', {
-        method: 'PUT',
-        body: JSON.stringify({ doc: projects, version: docVersion.current }),
-      })
-        .then((r) => {
+      void (async () => {
+        let localSaved = false;
+        let localError: unknown;
+        if (localStoreReady.current || docLoaded.current) {
+          try {
+            await writeDB(projects);
+            localSaved = true;
+          } catch (error) {
+            localError = error;
+          }
+        } else {
+          localError = new Error('本机数据读取未成功，已暂停自动覆盖本地副本');
+        }
+        if (generation !== saveGeneration.current) return;
+
+        if (!docLoaded.current) {
+          if (localSaved) {
+            setSaved(
+              migrateLocal
+                || migrationDeferred.current
+                ? '已保存至本地（待导入服务器）'
+                : '已保存至本地（等待服务器恢复）',
+            );
+          } else {
+            setSaved('本地保存失败');
+            setNotice(
+              `本机保存失败：${localError instanceof Error ? localError.message : '未知存储错误'}`,
+            );
+          }
+          return;
+        }
+
+        remoteSaveBusy.current = true;
+        try {
+          const result = await request<{ version: number }>(
+            '/api/v1/workspace/doc',
+            {
+              method: 'PUT',
+              body: JSON.stringify({
+                doc: withoutServerProjectIds(projects),
+                version: docVersion.current,
+              }),
+            },
+          );
           if (generation !== saveGeneration.current) return;
-          docVersion.current = r.version;
-          setSaved('已保存至服务器');
-        })
-        .catch((e: unknown) => {
+          docVersion.current = result.version;
+          remoteSavePending.current = false;
+          setSaved(
+            localSaved ? '已保存至服务器' : '已保存至服务器（本机副本失败）',
+          );
+          if (!localSaved) {
+            setNotice(
+              `服务器已保存，但本机副本写入失败：${localError instanceof Error ? localError.message : '未知存储错误'}`,
+            );
+          }
+        } catch (error) {
           if (generation !== saveGeneration.current) return;
-          if (e instanceof ApiError && e.status === 409) {
+          if (error instanceof ApiError && error.status === 409) {
             setNotice('其他设备已保存更新，请刷新页面加载最新内容');
             setSaved('保存冲突，需刷新');
+          } else if (localSaved) {
+            remoteSavePending.current = true;
+            setSaved('已保存至本地（待同步服务器）');
           } else {
-            setSaved('已保存至本地（服务器不可达）');
+            remoteSavePending.current = true;
+            setSaved('保存失败（本地与服务器均不可用）');
+            setNotice(
+              `本机和服务器都未保存成功。本机：${localError instanceof Error ? localError.message : '未知存储错误'}；服务器：${error instanceof Error ? error.message : '连接失败'}`,
+            );
           }
-        });
+        } finally {
+          remoteSaveBusy.current = false;
+        }
+      })();
     }, 300);
     return () => clearTimeout(id);
-  }, [projects, ready]);
+  }, [projects, ready, migrateLocal]);
   useEffect(() => {
     if (!notice) return;
     const t = setTimeout(() => setNotice(''), 3500);
@@ -790,6 +1095,230 @@ export default function Workspace() {
         p.id === active ? { ...fn(p), updated: new Date().toISOString() } : p,
       ),
     );
+  }
+  /**
+   * 应用 AI 返回的高层工作台动作。这里是唯一落地入口：动作经过白名单、类型
+   * 和当前项目校验后才会进入既有 update() 保存链路，模型不能直接改 DOM 或调用 API。
+   */
+  function applyAssistantActions(actions: WorkspaceAction[]): ActionRun[] {
+    const runs: ActionRun[] = [];
+    if (!actions.length) return runs;
+
+    let requestedPage: WorkspacePage | null = null;
+    let requestedPlanId: string | null = null;
+    let changed = 0;
+
+    const planByIndex = (index: unknown): Plan | undefined =>
+      typeof index === 'number' &&
+      Number.isInteger(index) &&
+      index >= 1 &&
+      index <= project.plans.length
+        ? project.plans[index - 1]
+        : undefined;
+
+    // set_current_plan 在视图循环里解析出目标，在下面的 update() 链路里统一落库。
+    let dataCurrentPlanId: string | null = null;
+
+    for (const action of actions) {
+      if (action.type === 'navigate' && action.panel) {
+        if (
+          ['home', 'workspace', 'archive', 'debug', 'plans'].includes(
+            action.panel,
+          )
+        ) {
+          requestedPage = action.panel;
+          changed += 1;
+          runs.push({
+            label: `切换到「${
+              panelMeta.find((item) => item.id === action.panel)?.title ??
+              action.panel
+            }」板块`,
+            ok: true,
+          });
+        }
+        continue;
+      }
+
+      if (action.type === 'select_plan') {
+        const target = planByIndex(action.plan_index);
+        if (!target) {
+          runs.push({ label: '切换方案', ok: false, detail: '方案序号无效' });
+          continue;
+        }
+        requestedPlanId = target.id;
+        requestedPage = requestedPage ?? 'plans';
+        changed += 1;
+        runs.push({ label: `切换到方案「${target.title}」`, ok: true });
+        continue;
+      }
+
+      if (action.type === 'set_current_plan') {
+        const target = planByIndex(action.plan_index);
+        if (!target) {
+          runs.push({ label: '设为当前方案', ok: false, detail: '方案序号无效' });
+          continue;
+        }
+        requestedPlanId = target.id;
+        requestedPage = requestedPage ?? 'plans';
+        dataCurrentPlanId = target.id;
+        changed += 1;
+        runs.push({ label: `已把「${target.title}」设为当前方案`, ok: true });
+        continue;
+      }
+
+      if (action.type === 'run_elder_test') {
+        if (!currentServerProjectId) {
+          runs.push({
+            label: '发起老人视角测试',
+            ok: false,
+            detail: '当前项目尚未同步到服务器，无法测试',
+          });
+          continue;
+        }
+        setElderAutoRun({
+          seq: Date.now() + Math.random(),
+          ...(Array.isArray(action.persona_ids)
+            ? {
+                persona_ids: action.persona_ids.filter(
+                  (id): id is string => typeof id === 'string' && Boolean(id),
+                ),
+              }
+            : {}),
+          ...(typeof action.photo_index === 'number'
+            ? { photo_index: action.photo_index }
+            : {}),
+          ...(typeof action.task === 'string' && action.task.trim()
+            ? { task: action.task.trim() }
+            : {}),
+        });
+        setElderOpen(true);
+        changed += 1;
+        runs.push({ label: '发起老人视角测试（已全部勾选老人并自动开跑）', ok: true });
+        continue;
+      }
+    }
+
+    const dataActions = actions.filter((action) =>
+      ['update_project', 'update_plan', 'create_plan', 'update_debug'].includes(
+        action.type,
+      ),
+    );
+    if (dataActions.length) {
+      update((source) => {
+        let next: Project = {
+          ...source,
+          fields: { ...source.fields },
+          facilities: [...source.facilities],
+          plans: source.plans.map((item) => ({ ...item })),
+          debugScenarios: [...source.debugScenarios],
+          debugRuns: [...source.debugRuns],
+          marks: source.marks.map((item) => ({ ...item })),
+        };
+
+        if (dataCurrentPlanId && next.plans.some((item) => item.id === dataCurrentPlanId)) {
+          next.current = dataCurrentPlanId;
+        }
+
+        for (const action of dataActions) {
+          const patch = action.patch ?? {};
+          if (action.type === 'update_project') {
+            if (typeof patch.name === 'string' && patch.name.trim())
+              next.name = patch.name.trim();
+            if (typeof patch.address === 'string') next.address = patch.address.trim();
+            if (Array.isArray(patch.facilities)) {
+              next.facilities = patch.facilities.filter(
+                (item): item is string => typeof item === 'string' && item.trim().length > 0,
+              ).map((item) => item.trim());
+            }
+            if (patch.fields && typeof patch.fields === 'object' && !Array.isArray(patch.fields)) {
+              for (const [key, value] of Object.entries(patch.fields)) {
+                if (typeof value === 'string' && value.trim()) next.fields[key] = value.trim();
+              }
+            }
+            changed += 1;
+            runs.push({ label: '已回填档案字段', ok: true });
+            continue;
+          }
+
+          if (action.type === 'update_debug') {
+            if (Array.isArray(patch.debugScenarios)) {
+              next.debugScenarios = patch.debugScenarios.filter(
+                (item): item is string => typeof item === 'string' && item.trim().length > 0,
+              ).map((item) => item.trim());
+            }
+            if (patch.debugEntry === 'pending' || patch.debugEntry === 'confirmed') {
+              next.debugEntry = patch.debugEntry;
+              if (patch.debugEntry === 'confirmed') {
+                runs.push({ label: '已确认进入调试阶段', ok: true });
+              }
+            } else if (Array.isArray(patch.debugScenarios)) {
+              runs.push({ label: '已更新调试场景', ok: true });
+            }
+            changed += 1;
+            continue;
+          }
+
+          if (action.type === 'create_plan') {
+            const planData = action.plan ?? {};
+            const id = crypto.randomUUID();
+            const created: Plan = {
+              id,
+              title:
+                typeof planData.title === 'string' && planData.title.trim()
+                  ? planData.title.trim()
+                  : `AI 方案 ${next.plans.length + 1}`,
+              body: '',
+              tasks: [],
+            };
+            for (const field of ASSISTANT_PLAN_FIELDS) {
+              const value = planData[field];
+              if (typeof value === 'string' && value.trim()) created[field] = value.trim();
+            }
+            if (Array.isArray(planData.tasks)) {
+              created.tasks = planData.tasks.filter(
+                (item): item is string => typeof item === 'string' && item.trim().length > 0,
+              ).map((item) => item.trim());
+            }
+            next.plans = [created, ...next.plans];
+            next.current = id;
+            requestedPlanId = id;
+            requestedPage = requestedPage ?? 'plans';
+            changed += 1;
+            runs.push({ label: `已生成方案「${created.title}」`, ok: true });
+            continue;
+          }
+
+          if (action.type === 'update_plan') {
+            const targetId = action.planId || next.current || next.plans[0]?.id;
+            if (!targetId) continue;
+            next.plans = next.plans.map((item) => {
+              if (item.id !== targetId) return item;
+              const result = { ...item };
+              for (const field of ASSISTANT_PLAN_FIELDS) {
+                const value = patch[field];
+                if (typeof value === 'string') result[field] = value.trim();
+              }
+              if (Array.isArray(patch.tasks)) {
+                result.tasks = patch.tasks.filter(
+                  (item): item is string => typeof item === 'string' && item.trim().length > 0,
+                ).map((item) => item.trim());
+              }
+              return result;
+            });
+            next.current = targetId;
+            requestedPlanId = targetId;
+            changed += 1;
+            runs.push({ label: '已更新方案内容', ok: true });
+          }
+        }
+        return next;
+      });
+    }
+
+    if (requestedPlanId) showPlanImmediately(requestedPlanId);
+    if (requestedPage) navigate(requestedPage);
+    if (changed) setNotice(`AI 已同步工作台 ${changed} 项操作`);
+    return runs;
   }
   function openProject(id: string) {
     const firstPlan = projects.find((p) => p.id === id)?.plans[0]?.id || '';
@@ -915,6 +1444,20 @@ export default function Workspace() {
     setName('');
     setNotice('创建成功');
   }
+  function openImagePicker() {
+    const input = file.current;
+    if (!input) return;
+    try {
+      if (typeof input.showPicker === 'function') {
+        input.showPicker();
+        return;
+      }
+    } catch {
+      // Fall back for browsers that expose showPicker but reject the activation.
+    }
+    input.click();
+  }
+
   async function upload(files: FileList | null) {
     if (!files) return;
     const photos: Photo[] = [];
@@ -929,15 +1472,15 @@ export default function Workspace() {
       }
       // 图片优先上传服务器材料库（doc 只存引用，避免 base64 撑爆文档）；服务器不可用回退 base64。
       let src = '';
-      if (spatialProjectId) {
+      if (currentServerProjectId) {
         try {
           const form = new FormData();
           form.append('file', f);
           const m = await request<{ id: string }>(
-            `/api/v1/projects/${spatialProjectId}/materials`,
+            `/api/v1/projects/${currentServerProjectId}/materials`,
             { method: 'POST', body: form },
           );
-          src = `/api/v1/projects/${spatialProjectId}/materials/${m.id}`;
+          src = `/api/v1/projects/${currentServerProjectId}/materials/${m.id}`;
         } catch {
           src = '';
         }
@@ -961,15 +1504,24 @@ export default function Workspace() {
   }
   /** 把本机 IndexedDB 旧数据导入服务器：图片补传材料库，项目整体并入工作台文档。 */
   async function importLocalProjects() {
-    const source = migrateLocal;
-    if (!source || migrateBusy) return;
+    if (!migrateLocal || migrateBusy) return;
+    const source = migrateLocal.map((project) => ({
+      ...project,
+      serverProjectId: projectsRef.current.find((item) => item.id === project.id)
+        ?.serverProjectId,
+    }));
+    if (source.some((project) => !project.serverProjectId)) {
+      setNotice('服务端项目映射尚未就绪，请稍后重试导入');
+      return;
+    }
     setMigrateBusy(true);
     try {
       const copied: Project[] = [];
       for (const proj of source) {
+        const backendProjectId = proj.serverProjectId;
         const photos: Photo[] = [];
         for (const photo of proj.photos) {
-          if (photo.src.startsWith('data:') && spatialProjectId) {
+          if (photo.src.startsWith('data:') && backendProjectId) {
             try {
               const blob = await (await fetch(photo.src)).blob();
               const form = new FormData();
@@ -980,12 +1532,12 @@ export default function Workspace() {
                 }),
               );
               const m = await request<{ id: string }>(
-                `/api/v1/projects/${spatialProjectId}/materials`,
+                `/api/v1/projects/${backendProjectId}/materials`,
                 { method: 'POST', body: form },
               );
               photos.push({
                 ...photo,
-                src: `/api/v1/projects/${spatialProjectId}/materials/${m.id}`,
+                src: `/api/v1/projects/${backendProjectId}/materials/${m.id}`,
               });
               continue;
             } catch {
@@ -999,6 +1551,7 @@ export default function Workspace() {
       setProjects(copied);
       setActive(copied[0]?.id || '');
       docLoaded.current = true;
+      migrationDeferred.current = false;
       setMigrateLocal(null);
       setNotice('已导入本机旧数据');
     } finally {
@@ -1027,18 +1580,28 @@ export default function Workspace() {
     if (!incoming.length) return;
 
     const room = Math.max(0, MAX_ATTACHMENT_COUNT - draftFiles.length);
+    let imageBytes = draftFiles
+      .filter((item) => item.kind === 'image')
+      .reduce((total, item) => total + item.size, 0);
     const accepted: DraftAttachment[] = [];
     let skipped = 0;
 
     setReadingFiles(true);
     try {
       for (const file of incoming) {
-        if (accepted.length >= room || file.size > MAX_ATTACHMENT_BYTES) {
+        const isImage = file.type.startsWith('image/');
+        if (
+          accepted.length >= room ||
+          file.size > MAX_ATTACHMENT_BYTES ||
+          (isImage && imageBytes + file.size > MAX_TOTAL_IMAGE_ATTACHMENT_BYTES)
+        ) {
           skipped += 1;
           continue;
         }
         try {
-          accepted.push(await readAttachment(file));
+          const attachment = await readAttachment(file);
+          accepted.push(attachment);
+          if (attachment.kind === 'image') imageBytes += attachment.size;
         } catch {
           skipped += 1;
         }
@@ -1052,7 +1615,7 @@ export default function Workspace() {
     }
     if (skipped) {
       setNotice(
-        `已跳过 ${skipped} 个文件：单个不超过 ${Math.round(MAX_ATTACHMENT_BYTES / 1024 / 1024)} MB，最多 ${MAX_ATTACHMENT_COUNT} 个`,
+        `已跳过 ${skipped} 个文件：单个不超过 ${Math.round(MAX_ATTACHMENT_BYTES / 1024 / 1024)} MB，图片合计不超过 ${Math.round(MAX_TOTAL_IMAGE_ATTACHMENT_BYTES / 1024 / 1024)} MB，最多 ${MAX_ATTACHMENT_COUNT} 个`,
       );
     } else if (accepted.length) {
       setNotice(`已添加 ${accepted.length} 个附件`);
@@ -1230,6 +1793,10 @@ export default function Workspace() {
           debugScenarioCount: project.debugScenarios.length,
           debugRunCount: project.debugRuns.length,
           planCount: project.plans.length,
+          planSummaries: project.plans.map((item, index) => ({
+            index: index + 1,
+            title: item.title,
+          })),
           fields: project.fields,
         },
         plan:
@@ -1266,12 +1833,24 @@ export default function Workspace() {
         aiAbort.current = null;
         setAiBusy(false);
         setAiPhase('');
+        const actionRuns = applyAssistantActions(parseWorkspaceActions(answer));
         applyArchiveFill(parseArchiveFill(answer));
         setMessages((m) => {
           const last = m[m.length - 1];
           if (!last || last.role !== 'assistant') return m;
-          if (stripArchiveFill(last.text).trim()) return m;
-          return [...m.slice(0, -1), { ...last, text: '（本次没有返回内容，请重试）' }];
+          // 动作执行结果以操作卡片回显；展示文本兜底剥掉动作块。
+          const cleaned = stripAssistantInternalProtocol(
+            stripArchiveFill(stripWorkspaceActions(last.text)),
+          );
+          const nextMessage: ChatMessage = {
+            ...last,
+            text: cleaned,
+            runs: actionRuns.length ? actionRuns : last.runs,
+          };
+          if (!cleaned.trim() && !actionRuns.length) {
+            nextMessage.text = '（本次没有返回内容，请重试）';
+          }
+          return [...m.slice(0, -1), nextMessage];
         });
       });
   }
@@ -1366,13 +1945,37 @@ export default function Workspace() {
           乡筑<span className="brand-en">XIANGZHU</span>
         </button>
         <div className="top-caption">
-          </div>
+          {page !== 'home' && currentServerProjectId && (
+            <button
+              className="top-elder-btn"
+              onClick={() => setElderOpen(true)}
+              title="把当前项目的照片交给老人视角智能体工作台做体验评估"
+            >
+              🧓 老人视角测试
+            </button>
+          )}
+        </div>
         <div className="profile">
           <span className="status-dot" />
           {saved}
           <span className="avatar">Z</span>张工
         </div>
       </header>
+      <ElderTestDialog
+        open={elderOpen}
+        onClose={() => {
+          setElderOpen(false);
+          setElderAutoRun(null);
+          setElderTextContext('');
+        }}
+        projectId={currentServerProjectId}
+        photos={(project?.photos ?? []) as { id: string; name: string; src: string }[]}
+        autoRun={elderAutoRun}
+        textContext={elderTextContext}
+        onAutoRunDone={(ok, detail) => {
+          if (!ok) setNotice(`老人视角测试启动失败：${detail}`);
+        }}
+      />
       {page === 'home' ? (
         <Landing
           projects={projects}
@@ -1899,7 +2502,7 @@ export default function Workspace() {
                                       onClick={(event) => {
                                         event.stopPropagation();
                                         setCategory(title);
-                                        file.current?.click();
+                                        openImagePicker();
                                       }}
                                     >
                                       <Upload size={17} />
@@ -1929,9 +2532,14 @@ export default function Workspace() {
                         setNotice(`「${title}」已发送到方案区`);
                       }}
                       onEmpty={() => setNotice('可在「转译平面图」上传或更换底图')}
+                      onElderPathTest={(context) => {
+                        setElderTextContext(context);
+                        setElderAutoRun(null);
+                        setElderOpen(true);
+                      }}
                       chatOpen={assistant}
                       onToggleChat={() => setAssistant(!assistant)}
-                      projectId={spatialProjectId}
+                      projectId={currentServerProjectId}
                       connected={spatialConnected}
                       satelliteImage={satellite?.src}
                     />
@@ -2503,13 +3111,17 @@ export default function Workspace() {
                       <p>{flow.nextActionLabel}</p>
                       <em
                         className={`assistant-ai-badge ${aiStatus?.available ? 'ready' : 'offline'}`}
-                        title={aiStatus?.available ? '已接入本机 CodeBuddy CLI' : '未检测到可用的 CodeBuddy CLI'}
+                        title={aiStatus
+                          ? `文本 AI：${aiStatus.textAI.configured ? `${aiStatus.textAI.provider === 'codebuddy' ? 'CodeBuddy' : 'API'}${aiStatus.textAI.protocol ? ` · ${aiStatus.textAI.protocol}` : ''}${aiStatus.textAI.model ? ` · ${aiStatus.textAI.model}` : ''}` : '未配置'}；生图：${aiStatus.imageGen.configured ? `已配置${aiStatus.imageGen.model ? ` · ${aiStatus.imageGen.model}` : ''}` : '未配置'}`
+                          : '正在读取 AI 配置状态'}
                       >
                         {aiStatus === null
-                          ? 'AI 连接中'
+                          ? 'AI 状态读取中'
                           : aiStatus.available
-                            ? `AI 已就绪${aiStatus.version ? ` · CLI ${aiStatus.version}` : ''}`
-                            : 'AI 未连接'}
+                            ? `${aiStatus.textAI.provider === 'codebuddy' ? 'CodeBuddy' : 'API'} 已配置`
+                            : aiStatus.textAI.provider === 'openai-compatible'
+                              ? 'AI API 待配置'
+                              : 'AI 未配置'}
                       </em>
                     </div>
                     <div className="assistant-header-actions">
@@ -2624,15 +3236,17 @@ export default function Workspace() {
                     ) : (
                       <div className="chat-messages">
                         {messages.map((m, i) => {
-                          const shown = stripArchiveFill(m.text);
+                          const shown = stripAssistantInternalProtocol(
+                            stripArchiveFill(stripWorkspaceActions(m.text)),
+                          );
                           const thinking = m.thinking?.trim() ?? '';
                           const streaming =
                             aiBusy && i === messages.length - 1;
-                          // 正文只含回填数据时不渲染空气泡；有思考过程时也不补占位。
+                          // 正文只含回填数据时不渲染空气泡；有思考过程/动作卡片时也不补占位。
                           const showText =
                             Boolean(shown) ||
                             streaming ||
-                            (!m.attachments?.length && !thinking);
+                            (!m.attachments?.length && !thinking && !m.runs?.length);
                           return (
                           <div className={`message ${m.role}`} key={i}>
                             {m.role === 'assistant' && <Leaf size={17} />}
@@ -2714,6 +3328,24 @@ export default function Workspace() {
                                     (streaming ? aiPhase || '正在生成…' : '')}
                                 </p>
                               )}
+                              {m.runs?.length ? (
+                                <div className="message-runs">
+                                  {m.runs.map((run, runIndex) => (
+                                    <div
+                                      key={runIndex}
+                                      className={'message-run' + (run.ok ? '' : ' failed')}
+                                    >
+                                      {run.ok ? (
+                                        <CheckCircle2 size={12} />
+                                      ) : (
+                                        <AlertTriangle size={12} />
+                                      )}
+                                      <span>{run.label}</span>
+                                      {run.detail ? <small>{run.detail}</small> : null}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : null}
                             </div>
                           </div>
                           );
@@ -3061,7 +3693,7 @@ export default function Workspace() {
               className="gallery-dialog-upload"
               onClick={() => {
                 if (galleryCategory) setCategory(galleryCategory);
-                file.current?.click();
+                openImagePicker();
               }}
             >
               <Upload size={16} />
@@ -3073,7 +3705,10 @@ export default function Workspace() {
       <Dialog
         open={migrateLocal !== null}
         onOpenChange={(open) => {
-          if (!open && !migrateBusy) setMigrateLocal(null);
+          if (!open && !migrateBusy) {
+            migrationDeferred.current = true;
+            setMigrateLocal(null);
+          }
         }}
       >
         <DialogContent className="village-dialog">
@@ -3090,7 +3725,10 @@ export default function Workspace() {
               type="button"
               className="rounded-lg border border-[#d4ded4] bg-white/70 px-4 py-2 text-[14px] text-[#2b2a24] transition hover:bg-white disabled:cursor-not-allowed disabled:opacity-50"
               disabled={migrateBusy}
-              onClick={() => setMigrateLocal(null)}
+              onClick={() => {
+                migrationDeferred.current = true;
+                setMigrateLocal(null);
+              }}
             >
               暂不导入
             </button>

@@ -124,6 +124,20 @@ a {
   letter-spacing: 3px;
   writing-mode: vertical-rl;
 }
+.top-elder-btn {
+  background: #ffffff22;
+  border: 1px solid #ffffff55;
+  color: #fff;
+  border-radius: 999px;
+  padding: 6px 16px;
+  font-size: 13px;
+  letter-spacing: 1px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.top-elder-btn:hover {
+  background: #ffffff3d;
+}
 .top-caption {
   border-left: 1px solid #ffffff42;
   padding-left: 30px;
@@ -4895,7 +4909,7 @@ button:disabled {
   }
 }
 
-/* Assistant: CodeBuddy CLI connection badge and streaming placeholder. */
+/* Assistant: AI provider status badge and streaming placeholder. */
 .assistant-ai-badge {
   display: inline-flex;
   align-items: center;
@@ -5189,6 +5203,40 @@ button:disabled {
   background: rgba(139, 176, 122, 0.18);
   color: #46693f;
   font-size: 10px;
+}
+
+/* Assistant: AI 工作台动作的执行结果卡片（切换板块/回填/测试/方案等）。 */
+.message-runs {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.message-run {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(120, 143, 110, 0.22);
+  background: rgba(139, 176, 122, 0.12);
+  color: #46693f;
+  font-size: 11px;
+}
+
+.message-run svg {
+  flex: none;
+}
+
+.message-run small {
+  color: #8a7a63;
+}
+
+.message-run.failed {
+  border-color: rgba(185, 28, 28, 0.28);
+  background: rgba(185, 28, 28, 0.08);
+  color: #b91c1c;
 }
 
 /* Assistant: 折叠的思考过程，默认收起，不占用正文的阅读视线。 */
